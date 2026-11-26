@@ -35,12 +35,18 @@ import options, commands, lineinfos, pathutils, msgs
 from icmodnames import moduleSuffix
 import std/[algorithm, os, sets, osproc, times, streams, syncio, strutils, strtabs]
 import "../dist/nimony/src/lib" / [nifbuilder, nifcoreparse]
+import ../dist/checksums/src/checksums/sha1
 
 const
-  IcConfigVersion* = "5"
+  IcConfigVersion* = "6"
     ## Artifact format version. Bump on any layout change here so a child built
     ## by an older compiler rejects a stale artifact and falls back to normal
     ## config loading instead of replaying a format it cannot parse.
+
+proc fileHash(path: string): string =
+  ## The text of a config file, as far as a later run can tell whether it changed.
+  try: result = $secureHashFile(path)
+  except IOError, OSError: result = ""
 
 proc writeIcConfig*(conf: ConfigRef; outfile: string) =
   ## Serialise the resolved config (the config-file switches recorded during
@@ -56,6 +62,7 @@ proc writeIcConfig*(conf: ConfigRef; outfile: string) =
       # (see `sourcesChanged`).
       for f in conf.configFiles:
         b.addStrLit f.string
+        b.addStrLit fileHash(f.string)
     b.withTree "nimcache":
       # Resolved build nimcache. Recorded (unlike the path-search switches) so the
       # driver, which replays this artifact instead of parsing `nim.cfg`, still
@@ -95,6 +102,16 @@ proc writeIcConfig*(conf: ConfigRef; outfile: string) =
         b.addTree "pf"
         b.addStrLit k
         b.addStrLit conf.moduleOverrides[k]
+        b.endTree()
+    b.withTree "probes":
+      # Inputs the config files and NimScript looked at besides their own text
+      # (is there a `config.nims` in that directory? what does `getEnv "X"`
+      # return?). A later run re-checks them in `sourcesChanged`.
+      for pr in conf.icConfigProbes:
+        b.addTree "pr"
+        b.addStrLit pr.kind
+        b.addStrLit pr.key
+        b.addStrLit (if pr.kind == "hash": fileHash(pr.key) else: pr.val)
         b.endTree()
     b.withTree "switches":
       for sw in conf.icConfigSwitches:
@@ -160,9 +177,12 @@ proc applyIcConfig*(conf: ConfigRef; infile: string): bool =
         # `conf.configFiles` is part of the build state (`extccomp`) and of
         # the `Hint: used config file` output, which must not depend on
         # whether the config came from the artifact.
+        var idx = 0
         c.loopInto:
           if c.kind == StrLit:
-            conf.configFiles.add AbsoluteFile(strVal(c))
+            # path, hash, path, hash ...
+            if idx mod 2 == 0: conf.configFiles.add AbsoluteFile(strVal(c))
+            inc idx
             inc c
           else:
             skip c
@@ -232,12 +252,29 @@ proc applyIcConfig*(conf: ConfigRef; infile: string): bool =
   endRead(c)
   result = sawMeta and version == IcConfigVersion
 
-proc sourcesChanged*(configFile: string): bool =
+proc probeChanged(kind, key, val: string): bool =
+  ## Re-ask a recorded probe; true when the answer is not the recorded one.
+  case kind
+  of "file": result = (if fileExists(key): "1" else: "0") != val
+  of "dir": result = (if dirExists(key): "1" else: "0") != val
+  of "env": result = (if existsEnv(key): getEnv(key) else: EnvAbsent) != val
+  of "hash": result = fileHash(key) != val
+  of "output": result = false # not an input: see `checkArtifact`
+  else: result = true # "volatile" and anything unknown: cannot be vouched for
+
+proc checkArtifact(configFile: string; changesProcess, printsOutput: var bool): bool =
   ## True when the precompiled config at `configFile` is missing, malformed,
   ## written by an incompatible version, or any recorded config *source* file is
   ## newer than it (or has vanished) — i.e. the artifact must be regenerated.
   ## Mirrors nifler's `sourcesChanged`: the source list lives inside the artifact
   ## so this needs no out-of-band knowledge of which `nim.cfg`s were read.
+  ## `changesProcess` is set when the config script changed the process
+  ## ("process" probe: working directory, environment), which a replay cannot
+  ## do for the process that replays it, and no input of the config has changed
+  ## (such an artifact is always reported as stale: `nim ic` has no process to
+  ## change).
+  ## `printsOutput` is set when it wrote to
+  ## the console ("output" probe, `echo`), which a replay does not repeat.
   if not fileExists(configFile): return true
   let modtime = getLastModificationTime(configFile)
   var pool = newPool()
@@ -246,6 +283,8 @@ proc sourcesChanged*(configFile: string): bool =
     stmtsTag = tags.registerTag("stmts")
     metaTag = tags.registerTag("meta")
     sourcesTag = tags.registerTag("sources")
+    probesTag = tags.registerTag("probes")
+    prTag = tags.registerTag("pr")
   var buf = parseFromFile(configFile, 1000, pool, tags)
   var c = beginRead(buf)
   if c.kind != TagLit or c.cursorTagId != stmtsTag:
@@ -253,6 +292,7 @@ proc sourcesChanged*(configFile: string): bool =
     return true
   var version = ""
   var depsChanged = false
+  var sawProcess, sawVolatile = false
   c.loopInto:
     if c.kind == TagLit and c.cursorTagId == metaTag:
       c.loopInto:
@@ -261,19 +301,55 @@ proc sourcesChanged*(configFile: string): bool =
           inc c
         else:
           skip c
+    elif c.kind == TagLit and c.cursorTagId == probesTag:
+      c.loopInto:
+        if c.kind == TagLit and c.cursorTagId == prTag:
+          var parts: seq[string] = @[]
+          c.loopInto:
+            if c.kind == StrLit:
+              parts.add strVal(c)
+              inc c
+            else:
+              skip c
+          if parts.len == 3:
+            if parts[0] == "output": printsOutput = true
+            if parts[0] == "process": sawProcess = true
+            elif parts[0] == "volatile": sawVolatile = true
+            elif probeChanged(parts[0], parts[1], parts[2]):
+              depsChanged = true
+        else:
+          skip c
     elif c.kind == TagLit and c.cursorTagId == sourcesTag:
+      var idx = 0
+      var dep = ""
       c.loopInto:
         if c.kind == StrLit:
-          let dep = strVal(c)
-          if not fileExists(dep) or getLastModificationTime(dep) >= modtime:
+          if idx mod 2 == 0:
+            dep = strVal(c)
+            # newer than the artifact: edited while it was being made, or since
+            if not fileExists(dep) or getLastModificationTime(dep) >= modtime:
+              depsChanged = true
+          elif fileHash(dep) != strVal(c):
+            # a different text under an older (or equal) time stamp: `cp -p`,
+            # `tar x`, `git checkout` of an older revision
             depsChanged = true
+          inc idx
           inc c
         else:
           skip c
     else:
       skip c
   endRead(c)
-  result = depsChanged or version != IcConfigVersion
+  # `changesProcess`: no input of the config has changed. It has to run in the
+  # process that uses it, whatever else it does (a command it runs is no
+  # reason to run it again before that).
+  if sawProcess and not depsChanged and version == IcConfigVersion:
+    changesProcess = true
+  result = depsChanged or sawProcess or sawVolatile or version != IcConfigVersion
+
+proc sourcesChanged*(configFile: string): bool =
+  var changesProcess, printsOutput = false
+  result = checkArtifact(configFile, changesProcess, printsOutput)
 
 proc produceIcConfig*(conf: ConfigRef) =
   ## The `cmdIcConfig` command. By the time it runs, the normal pipeline has
@@ -283,8 +359,30 @@ proc produceIcConfig*(conf: ConfigRef) =
   if outPath.len == 0:
     rawMessage(conf, errGenerated, "icconfig: missing output path (--icConfigOut)")
     return
-  createDir(parentDir(outPath))
-  writeIcConfig(conf, outPath)
+  try:
+    createDir(parentDir(outPath))
+    writeIcConfig(conf, outPath)
+  except IOError, OSError:
+    # the nimcache cannot be written: reported like the C files that cannot be
+    # written there (`cgen.nim`), not as a crash of the producer
+    rawMessage(conf, errCannotOpenFile, outPath)
+
+proc wantsPrecompiledConfig*(conf: ConfigRef): bool =
+  ## Whether this process, the one the user started, loads its config through
+  ## the precompiled artifact instead of evaluating it. Only the compile and
+  ## check commands of a project file: the other commands either have nothing to
+  ## precompile (`--version`, `dump`) or run or rewrite the config themselves
+  ## (`nim e`, `--eval`, standard input, a `.nims` project), where the producer
+  ## would run it and the real run would then not.
+  conf.precompiledConfig and conf.icConfigOut.len == 0 and
+    conf.icPreparsedConfig.len == 0 and
+    # the codegen child of `nim c` gets the config its parent replayed, or
+    # loads it plainly: it never runs a producer of its own
+    not conf.isCodegenChild and
+    conf.cmd in {cmdCompileToC, cmdCompileToCpp, cmdCompileToOC, cmdCompileToJS,
+                 cmdCheck} and
+    conf.projectName.len > 0 and not conf.projectIsStdin and
+    not conf.projectIsCmd and not conf.projectFull.string.endsWith(".nims")
 
 proc ensureIcConfig*(conf: ConfigRef) =
   ## Driver-side (`cmdIc`). Make sure an up-to-date precompiled config exists,
@@ -304,12 +402,18 @@ proc ensureIcConfig*(conf: ConfigRef) =
   # produced — `commandIc` performs the same check later, but by then the artifact
   # would already live in the cache and the wipe would delete it.
   createDir(cacheDir)
-  let versionFile = cacheDir / "ic.version"
-  let stamp = if fileExists(versionFile): readFile(versionFile) else: ""
-  if stamp != icFormatVersion:
-    removeDir(cacheDir)
-    createDir(cacheDir)
-    writeFile(versionFile, icFormatVersion)
+  # The producer re-runs the ORIGINAL command (only `--icConfigOut` is added),
+  # so that `getCommand()`, `-d:` and everything else a config file can look at
+  # is what the real run sees. `nim ic`/`track` keep their own `icconfig`
+  # command: their producer never needed to see `ic`.
+  let isIc = conf.cmd in {cmdIc, cmdTrack} or isIcDriver(conf)
+  if isIc:
+    let versionFile = cacheDir / "ic.version"
+    let stamp = if fileExists(versionFile): readFile(versionFile) else: ""
+    if stamp != icFormatVersion:
+      removeDir(cacheDir)
+      createDir(cacheDir)
+      writeFile(versionFile, icFormatVersion)
   # Projects in the same nimcache can load different config.nims chains or
   # project-specific .cfg files. Keep their snapshots separate; the build
   # signature still compares effective settings so equivalent configs can
@@ -324,7 +428,8 @@ proc ensureIcConfig*(conf: ConfigRef) =
   # producer, even when they look like compiler switches. Only `nim track`
   # accepts compiler switches after the project; move those before it.
   # The producer re-reads `nim.cfg` itself.
-  var pargs = @["icconfig", "--icConfigOut:" & outPath]
+  var pargs = @["--icConfigOut:" & outPath]
+  if isIc: pargs.insert "icconfig", 0
   # The command token is dropped below, so `nim cpp --ic:on` would hand the
   # producer a C-backend config: name the backend explicitly. (`nim ic
   # --backend:cpp` already carries the switch; the duplicate is harmless.)
@@ -348,9 +453,20 @@ proc ensureIcConfig*(conf: ConfigRef) =
       pargs.add a
     elif not droppedCmd:
       droppedCmd = true  # drop the original command token (`ic`/`track`)
+      if not isIc: pargs.add a # ... but a non-IC command is kept
     else:
       rest.add a
       if conf.cmd != cmdTrack: break # everything after the project is a program argument
+  # Name the project the way the artifact is named: canonical, with its
+  # extension. A spelling the file system cannot resolve (`src/main`, whose
+  # `src/main.nim` exists) would otherwise stay as typed in the producer, and
+  # the `probes` it records for `<project>.nims` and `<project>.nim.cfg` would
+  # follow that spelling (`/var/...` where the others say `/private/var/...`).
+  # One snapshot name must have one content.
+  if rest.len > 0: rest[0] = conf.projectFull.string
+  # The replay says which config files it stands for (`hintConf`); the
+  # producer's own hints about them would show twice.
+  if not isIc: pargs.add "--hint:Conf:off"
   for a in rest: pargs.add a
   # The config also depends on the command line: `config.nims` can read
   # `-d:` values (`const mode {.strdefine.}`) and branch on them. Remember the
@@ -359,20 +475,84 @@ proc ensureIcConfig*(conf: ConfigRef) =
   # different `--out:` does not alter the artifact's content (and with it the
   # config signature that selects the semantic cache directory).
   let argsPath = outPath & ".args"
-  let argsContent = pargs.join("\n")
+  # The compiler binary is part of the key too: `config.nims` reads `NimVersion`
+  # and `defined(nimHasX)`, which change when the compiler is rebuilt.
+  let exe = getAppFilename()
+  let argsContent = pargs.join("\n") & "\n--exe:" & exe & ":" &
+    $getFileSize(exe) & ":" & $getLastModificationTime(exe).toUnix &
+    "\n--cwd:" & getCurrentDir() # relative paths a config file probes
   let argsChanged = not fileExists(argsPath) or readFile(argsPath) != argsContent
+  if not isIc and not argsChanged and fileExists(outPath):
+    # What the artifact recorded about this command line: a config that changes
+    # the process is loaded by this process right away, without a producer that
+    # would run it (and print what it prints) once more.
+    var changesProcess, printsOutput = false
+    discard checkArtifact(outPath, changesProcess, printsOutput)
+    if changesProcess: return
   if not fileExists(outPath) or argsChanged or sourcesChanged(outPath):
     createDir(cacheDir)
     let started = getTime()
-    let p = startProcess(getAppFilename(), args = pargs,
-                         options = {poStdErrToStdOut})
-    let outp = p.outputStream.readAll()
+    # Written beside the artifact and renamed into place: two processes that find
+    # it stale at the same time (an IDE and a shell) must never see a half-written
+    # file, and `argsContent` above names the final path, not this one.
+    let tmpPath = outPath & "." & $getCurrentProcessId() & ".tmp"
+    var spawnArgs = pargs
+    for a in spawnArgs.mitems:
+      if a == "--icConfigOut:" & outPath: a = "--icConfigOut:" & tmpPath
+    var changesProcess, printsOutput = false
+    # `nim ic` reads the producer's output and reports its failure itself. The
+    # producer of an ordinary command writes to the streams of the user's
+    # command, so that what the config prints (`echo`) or fails with is what
+    # the plain load shows, in the same place; its exit code is then ours.
+    let p = startProcess(getAppFilename(), args = spawnArgs,
+                         options = (if isIc: {poStdErrToStdOut} else: {poParentStreams}))
+    let outp = if isIc: p.outputStream.readAll() else: ""
     let code = p.waitForExit()
     p.close()
-    if code != 0 or not fileExists(outPath):
+    if code != 0 and not isIc:
+      removeFile(tmpPath)
+      quit(code)
+    if code != 0 or not fileExists(tmpPath):
+      removeFile(tmpPath)
       rawMessage(conf, errGenerated,
         "failed to produce precompiled config (exit code " & $code & "):\n" & outp)
       return
-    writeFile(argsPath, argsContent)
-    setLastModificationTime(outPath, started)
+    if not isIc:
+      discard checkArtifact(tmpPath, changesProcess, printsOutput)
+    if not isIc and not changesProcess and not printsOutput and fileExists(argsPath) and
+        readFile(argsPath) == argsContent and not sourcesChanged(outPath):
+      # A run that started at the same time has stored this very config (same
+      # command line, config files unchanged). Replacing its artifact would
+      # fail on Windows while a third process reads it, so leave it be.
+      removeFile(tmpPath)
+    else:
+      try:
+        moveFile(tmpPath, outPath)
+      except OSError:
+        if isIc: raise
+        # Windows refuses to replace a file that another process has open. Two
+        # first runs at the same time produce the same artifact (same command
+        # line, same config): when the other one is in place, theirs will do.
+        removeFile(tmpPath)
+        if not fileExists(outPath): raise
+      if changesProcess:
+        # The config changed this process's working directory or environment
+        # (`cd`, `putEnv`): only a run of the config in the process itself does
+        # that, so it is loaded the plain way below. The artifact and its stamp
+        # are stored, and the next run, seeing the "process" probe, loads the
+        # config plainly without a producer.
+        writeFile(argsPath, argsContent)
+      elif printsOutput:
+        # The config printed: the producer showed it to the user in this run, and
+        # a replay would not show it again. Without the `.args` stamp the next
+        # run produces the config again, so every run shows it once.
+        removeFile(argsPath)
+      else:
+        writeFile(argsPath, argsContent)
+      setLastModificationTime(outPath, started)
+    if changesProcess:
+      # the producer has shown what the config printed in this run
+      conf.icConfigOutputShown = true
+      return
+  conf.icConfigOfPlainCommand = not isIc
   conf.icPreparsedConfig = outPath
