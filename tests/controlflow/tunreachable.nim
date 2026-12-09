@@ -2,11 +2,12 @@ discard """
   cmd: "nim check --warningAsError:UnreachableCode $file"
   action: "reject"
   nimout: '''
-tunreachable.nim(26, 3) Error: unreachable code after 'return' statement or '{.noReturn.}' proc [UnreachableCode]
-tunreachable.nim(33, 3) Error: unreachable code after 'return' statement or '{.noReturn.}' proc [UnreachableCode]
-tunreachable.nim(42, 3) Error: unreachable code after 'return' statement or '{.noReturn.}' proc [UnreachableCode]
-tunreachable.nim(65, 5) Error: unreachable code after 'return' statement or '{.noReturn.}' proc [UnreachableCode]
-tunreachable.nim(77, 5) Error: unreachable code after 'return' statement or '{.noReturn.}' proc [UnreachableCode]
+tunreachable.nim(27, 3) Error: unreachable code after 'return' statement or '{.noReturn.}' proc [UnreachableCode]
+tunreachable.nim(34, 3) Error: unreachable code after 'return' statement or '{.noReturn.}' proc [UnreachableCode]
+tunreachable.nim(43, 3) Error: unreachable code after 'return' statement or '{.noReturn.}' proc [UnreachableCode]
+tunreachable.nim(66, 5) Error: unreachable code after 'return' statement or '{.noReturn.}' proc [UnreachableCode]
+tunreachable.nim(78, 5) Error: unreachable code after 'return' statement or '{.noReturn.}' proc [UnreachableCode]
+tunreachable.nim(87, 10) Error: unreachable: 'MyErr' is a subtype of 'ValueError', which an earlier branch catches [UnreachableCode]
 '''
 """
   
@@ -77,3 +78,16 @@ block:
     echo "after"
 
   exhaustive(true)
+
+# bug #26812: a branch for a subtype after a branch for its base type never runs
+type MyErr = object of ValueError
+proc main5() =
+  try: discard
+  except ValueError: discard
+  except MyErr: discard
+  try: discard
+  except ValueError, MyErr: discard # one branch: redundant, not unreachable
+  try: discard
+  except MyErr: discard # subtype first: reachable
+  except ValueError: discard
+main5()
