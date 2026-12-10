@@ -71,4 +71,14 @@ jobs:
           done
           echo "=== 8. static link"
           nim cpp --hints:off --threads -d:nimTtlsemulationCase3 --passL:-static -o:c3s.exe tl.nim; ./c3s.exe; echo "static exit=$?"
+          echo "=== 9. dist/mingw64/bin before Git's /ucrt64/bin"
+          (export PATH="$GITHUB_WORKSPACE/dist/mingw64/bin:$PATH"; for i in 1 2 3; do ./c3.exe; echo "c3 exit=$?"; done; ./testament/testament r tests/misc/ttlsemulation.nim 2>&1 | grep -E "^(PASS|FAIL)")
+          echo "=== 10. versions of the runtime DLLs"
+          for d in "C:/Program Files/Git/ucrt64/bin" "$GITHUB_WORKSPACE/dist/mingw64/bin"; do
+            for f in libgcc_s_seh-1.dll libwinpthread-1.dll libstdc++-6.dll; do
+              p="$d/$f"; [ -f "$p" ] || { echo "missing $p"; continue; }
+              echo "$p $(sha256sum "$p" | cut -c1-16) $(stat -c %s "$p") $(powershell -NoProfile -Command "(Get-Item '$p').VersionInfo.FileVersion")"
+            done
+          done
+          git --version
           exit 0
