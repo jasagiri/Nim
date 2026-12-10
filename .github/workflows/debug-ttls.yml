@@ -81,4 +81,7 @@ jobs:
             done
           done
           git --version
+          echo "=== 11. the CI fix: move Git's /ucrt64/bin to the end"
+          echo "before: $(echo "$PATH" | cut -d: -f1-3)"
+          (PATH="${PATH#/ucrt64/bin:}:/ucrt64/bin"; echo "after: $(echo "$PATH" | cut -d: -f1-3)"; for i in 1 2 3; do ./c3.exe; echo "c3 exit=$?"; done; ./testament/testament r tests/misc/ttlsemulation.nim 2>&1 | grep -E "^(PASS|FAIL)"; which git gcc g++)
           exit 0
