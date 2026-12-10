@@ -1,0 +1,74 @@
+# debug-only (never PR'd): why tests/misc/ttlsemulation.nim Case3 exits with 1 on the
+# windows-2025 runner image 20261207.x (passes on 20261111.x).
+name: debug-ttls
+on:
+  push:
+    branches: [debug-ttlsemulation]
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: image
+        run: |
+          echo "ImageVersion=$ImageVersion ImageOS=$ImageOS"
+          cmd //c ver
+          fsutil fsinfo volumeinfo D: | head -12 || true
+          fsutil fsinfo volumeinfo C: | head -12 || true
+      - name: deps (as ci_main)
+        run: |
+          set -e
+          . ci/funs.sh
+          nimInternalInstallDepsWindows
+          echo "$GITHUB_WORKSPACE/dist/mingw64/bin" >> "$GITHUB_PATH"
+          echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"
+      - name: build compiler (as ci_main)
+        run: |
+          set -e
+          . ci/funs.sh
+          nimBuildCsourcesIfNeeded CC=gcc ucpu=amd64
+          nim c koch
+          ./koch boot -d:release
+          nim c -d:release testament/testament
+          nim -v; g++ --version | head -1
+      - name: probes
+        run: |
+          set +e
+          cp tests/misc/mtlsemulation.h tests/misc/tdbg_ttls.nim .
+          cp tests/misc/ttlsemulation.nim tl.nim
+          echo "=== 1. testament, as CI"
+          ./testament/testament r tests/misc/ttlsemulation.nim 2>&1 | grep -E "PASS|FAIL|exit"
+          echo "=== 2. Case3 cpp, run directly (x5)"
+          nim cpp --hints:off --threads -d:nimTtlsemulationCase3 -o:c3.exe tl.nim
+          for i in 1 2 3 4 5; do ./c3.exe; echo "exit=$?"; done
+          echo "=== 2b. Case1 / Case2 cpp"
+          nim cpp --hints:off --threads -d:nimTtlsemulationCase1 --tlsEmulation:on -o:c1.exe tl.nim; ./c1.exe; echo "case1 exit=$?"
+          nim cpp --hints:off --threads -d:nimTtlsemulationCase2 --tlsEmulation:off -o:c2.exe tl.nim; ./c2.exe; echo "case2 exit=$?"
+          echo "=== 3. -d:noSignalHandler"
+          nim cpp --hints:off --threads -d:nimTtlsemulationCase3 -d:noSignalHandler -o:c3n.exe tl.nim
+          ./c3n.exe; rc=$?; printf "exit=%d hex=0x%08X\n" $rc $rc
+          cmd //c "c3n.exe & echo cmd-exit=%ERRORLEVEL%"
+          echo "=== 4. gdb"
+          gdb -batch -ex run -ex bt -ex "info sharedlibrary" ./c3n.exe 2>&1 | tail -40
+          echo "=== 5. DLLs"
+          objdump -p c3.exe | grep "DLL Name"
+          for d in libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll; do echo "-- $d"; where.exe $d 2>&1 | head -5; done
+          echo "$PATH" | tr ':' '\n' | head -30
+          echo "=== 6. NTFS C: vs ReFS D:"
+          mkdir -p /c/tdbg && cp c3.exe c3n.exe /c/tdbg/ && (cd /c/tdbg && ./c3.exe; echo "C: exit=$?"; ./c3n.exe; echo "C: noSig exit=$?")
+          echo "=== 7. split by type"
+          for v in "" "-d:useFoo2" "-d:useFoo3" "-d:useFoo2 -d:useFoo3"; do
+            nim cpp --hints:off --threads $v -o:t.exe tdbg_ttls.nim && ./t.exe; echo "[$v] exit=$?"
+            nim cpp --hints:off --threads -d:noSignalHandler $v -o:tn.exe tdbg_ttls.nim && ./tn.exe; rc=$?; printf "[$v noSig] exit=%d hex=0x%08X\n" $rc $rc
+          done
+          echo "=== 8. static link"
+          nim cpp --hints:off --threads -d:nimTtlsemulationCase3 --passL:-static -o:c3s.exe tl.nim; ./c3s.exe; echo "static exit=$?"
+          exit 0
