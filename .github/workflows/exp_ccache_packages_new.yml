@@ -1,0 +1,231 @@
+name: exp packages new
+# Generated for an experiment in this fork; not for upstream.
+on:
+  push:
+    branches: ['exp-ccache-cancel']
+  workflow_dispatch:
+    inputs:
+      mode:
+        default: 'normal'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        batch: ["0_3"] # list of `index_num`
+        include:
+          # ubuntu-latest is Ubuntu 26.04, which has no libpcre3; run on the
+          # same image as ci_main.yml without renaming the jobs
+          - os: ubuntu-latest
+            image: ubuntu-24.04
+            cpu: amd64
+    name: '${{ matrix.os }} (batch: ${{ matrix.batch }})'
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 60 # refs bug #18178
+    permissions:
+      contents: read
+      actions: write # 'ccache: delete older entries'
+    env:
+      NIM_TEST_PACKAGES: "1"
+      NIM_TESTAMENT_BATCH: ${{ matrix.batch }}
+    steps:
+      - name: 'Checkout'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - name: 'Install node.js'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: 'Install dependencies (Linux amd64)'
+        if: runner.os == 'Linux' && matrix.cpu == 'amd64'
+        run: |
+          sudo apt-get update -qq
+          DEBIAN_FRONTEND='noninteractive' \
+            sudo apt-get install --no-install-recommends -yq \
+              libcurl4-openssl-dev libgc-dev libsdl1.2-dev libsfml-dev \
+              valgrind libc6-dbg libblas-dev liblapack-dev libpcre3 xorg-dev
+      - name: 'Install dependencies (macOS)'
+        if: runner.os == 'macOS'
+        run: brew install boehmgc make sfml gtk+3
+        # XXX can't find boehm and gtk on macos 13
+      - name: 'Install dependencies (Windows)'
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -e
+          . ci/funs.sh
+          nimInternalInstallDepsWindows
+          echo_run echo "${{ github.workspace }}/dist/mingw64/bin" >> "${GITHUB_PATH}"
+
+      # ccache: the C compiler's output is kept in the GitHub Actions cache. A copy (or link)
+      # of ccache named like the compiler is put in front of PATH, so Nim calls `gcc`/`clang`
+      # as usual and goes through ccache. Only devel pushes save the cache; PRs read it.
+      # Removing these `ccache:` steps turns it off; nothing else depends on them.
+      # To run a job without it, add `CCACHE_DISABLE: '1'` to the job's `env`.
+      - name: 'ccache: install'
+        run: |
+          set -e
+          # 4.12 or later: older versions hash `-march=native` as written, so an object built
+          # for one runner's CPU is reused on another.
+          v=4.14.3
+          url=https://github.com/ccache/ccache/releases/download/v$v
+          bin="$RUNNER_TEMP/ccache-bin"
+          mkdir -p "$bin" "$RUNNER_TEMP/ccache"
+          # A release download can fail transiently (GitHub has answered with HTTP 618). Retry,
+          # and if it still fails, build without ccache rather than fail the job.
+          fetch() { curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/$1" "$url/$1"; }
+          skip() { echo "::warning::could not download ccache $v; building without it"; exit 0; }
+          case "$RUNNER_OS" in
+            Linux)
+              fetch ccache-$v-linux-x86_64-glibc.tar.xz || skip
+              tar -xJf "$RUNNER_TEMP/ccache-$v-linux-x86_64-glibc.tar.xz" -C "$RUNNER_TEMP"
+              cp "$RUNNER_TEMP/ccache-$v-linux-x86_64-glibc/ccache" "$bin/"
+              # clang too: some packages (e.g. taskpools) compile their tests with it
+              for c in gcc g++ cc c++ clang clang++; do ln -s ccache "$bin/$c"; done ;;
+            macOS)
+              fetch ccache-$v-darwin.tar.gz || skip
+              tar -xzf "$RUNNER_TEMP/ccache-$v-darwin.tar.gz" -C "$RUNNER_TEMP"
+              cp "$RUNNER_TEMP/ccache-$v-darwin/ccache" "$bin/"
+              for c in clang clang++ cc c++; do ln -s ccache "$bin/$c"; done ;;
+          esac
+          export CCACHE_DIR="$RUNNER_TEMP/ccache"  # also for --max-size below
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
+          # the runner image changes; compare the compiler by content, not by its mtime
+          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
+          "$bin/ccache" --max-size=2G
+          "$bin/ccache" --version | head -1
+          echo "CCACHE_INSTALLED=1" >> "$GITHUB_ENV"
+
+      - name: 'exp: hold before the restore'
+        if: inputs.mode == 'hold'
+        run: sleep 1800
+
+      - name: 'ccache: restore'
+        id: ccache-restore
+        if: env.CCACHE_INSTALLED == '1'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: new-ccache-packages-${{ matrix.os }}-${{ matrix.batch }}-${{ github.run_id }}
+          restore-keys: new-ccache-packages-${{ matrix.os }}-${{ matrix.batch }}-
+
+      # ccache keeps its statistics in the cache directory, so a restored cache carries the
+      # counts of the runs before. Reset them, so that 'ccache: statistics' shows this run.
+      - name: 'ccache: reset statistics'
+        if: env.CCACHE_INSTALLED == '1'
+        run: ccache --zero-stats
+
+      - name: 'Add build binaries to PATH'
+        shell: bash
+        run: echo "${{ github.workspace }}/bin" >> "${GITHUB_PATH}"
+
+      - name: 'System information'
+        shell: bash
+        run: . ci/funs.sh && nimCiSystemInfo
+
+      - name: 'Build csourcesAny'
+        shell: bash
+        run: . ci/funs.sh && nimBuildCsourcesIfNeeded CC=gcc ucpu='${{ matrix.cpu }}'
+
+      - name: 'Build and test package source cache'
+        run: |
+          nim c -d:release --out:"$RUNNER_TEMP/package_source_cache" ci/package_source_cache.nim
+          nim c -r --out:"$RUNNER_TEMP/test_package_source_cache" ci/test_package_source_cache.nim "$RUNNER_TEMP/package_source_cache"
+
+      - name: 'Package source cache key'
+        id: source-key
+        env:
+          SCOPE: new-package-sources-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.batch }}
+          INPUTS: ${{ hashFiles('testament/important_packages.nim', 'testament/packagebatches.nim', 'testament/categories.nim', 'koch.nim', 'ci/package_source_cache.nim', 'ci/test_package_source_cache.nim', '.github/workflows/ci_packages.yml') }}
+        run: |
+          echo "scope=$SCOPE" >> "$GITHUB_OUTPUT"
+          echo "revision=$SCOPE-$INPUTS" >> "$GITHUB_OUTPUT"
+
+      - name: 'Restore package sources'
+        id: source-cache
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/package-sources
+          # Never save this lookup key: a matching old exact key would hide a
+          # newer scheduled/manual snapshot because Actions caches are immutable.
+          key: ${{ steps.source-key.outputs.revision }}-lookup-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ steps.source-key.outputs.revision }}-snapshot-
+            ${{ steps.source-key.outputs.scope }}-
+
+      - name: 'Use package sources'
+        id: source-setup
+        continue-on-error: true
+        env:
+          # PRs only consume mirrors. Existing devel matrix jobs populate new
+          # snapshots when the package list/tooling changes, or on a refresh.
+          NIM_CI_GIT_POPULATE: ${{ true && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !startsWith(steps.source-cache.outputs.cache-matched-key, format('{0}-snapshot-', steps.source-key.outputs.revision)))) }}
+        run: |
+          "$RUNNER_TEMP/package_source_cache" setup "$RUNNER_TEMP/package-sources" "$RUNNER_TEMP/package-source-session"
+
+      - name: 'koch, Run CI'
+        shell: bash
+        run: . ci/funs.sh && nimInternalBuildKochAndRunCI
+
+      - name: 'ccache: statistics'
+        if: always() && env.CCACHE_INSTALLED == '1'
+        run: ccache --show-stats
+
+      # Only pushes to devel save, so PRs never add to the repository's 10 GB of cache.
+      # A cancelled run saves only when it had restored a cache: cancelled before or during
+      # the restore, it holds next to nothing, and as the newest entry the next run would read it.
+      - name: 'ccache: save'
+        id: ccache-save
+        if: always() && (!cancelled() || steps.ccache-restore.outputs.cache-matched-key != '') && true && env.CCACHE_INSTALLED == '1'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: new-ccache-packages-${{ matrix.os }}-${{ matrix.batch }}-${{ github.run_id }}
+      # Keep one cache per job. Every devel push saves a new entry for each job, and the
+      # repository's 10 GB hold only about two pushes of them, so GitHub evicted entries
+      # before the next run could read them; the slowest jobs (macOS) were hit most.
+      # ci/ccache_prune.nim deletes the entries of this job that are older than the one just saved.
+      # It is built with the nim of this job; when the build failed, the old entries stay until the next run.
+      - name: 'ccache: delete older entries'
+        if: always() && true && env.CCACHE_INSTALLED == '1' && steps.ccache-save.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: new-ccache-packages-${{ matrix.os }}-${{ matrix.batch }}-
+          KEY: new-ccache-packages-${{ matrix.os }}-${{ matrix.batch }}-${{ github.run_id }}
+        run: |
+          set -eo pipefail
+          nim c -r --hints:off --out:"$RUNNER_TEMP/test_ccache_prune" ci/test_ccache_prune.nim
+          nim c -r --hints:off --out:"$RUNNER_TEMP/ccache_prune" ci/ccache_prune.nim --prefix:"$PREFIX" --key:"$KEY"
+
+      - name: 'Save package sources'
+        id: source-save
+        if: success() && steps.source-setup.outputs.populate == 'true'
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/package-sources
+          key: ${{ steps.source-key.outputs.revision }}-snapshot-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Keep one snapshot per job, as for ccache: a set of the six snapshots is about 5.7 GB of
+      # the repository's 10 GB, so two generations of them push out the ccache entries.
+      - name: 'Delete older package sources'
+        if: success() && steps.source-save.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: ${{ steps.source-key.outputs.scope }}-
+          KEY: ${{ steps.source-key.outputs.revision }}-snapshot-${{ github.run_id }}-${{ github.run_attempt }}
+        run: nim c -r --hints:off --out:"$RUNNER_TEMP/ccache_prune" ci/ccache_prune.nim --prefix:"$PREFIX" --key:"$KEY"
