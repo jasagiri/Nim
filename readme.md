@@ -1,3 +1,4 @@
+<!-- fork test: a change that does not concern the documentation -->
 # <img src="https://raw.githubusercontent.com/nim-lang/assets/master/Art/logo-crown.png" height="28px"/> Nim
 
 [![Build Status](https://github.com/nim-lang/Nim/actions/workflows/ci_main.yml/badge.svg?branch=devel)](https://github.com/nim-lang/Nim/actions/workflows/ci_main.yml?query=branch%3Adevel)
